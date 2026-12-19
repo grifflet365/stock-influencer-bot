@@ -28,21 +28,32 @@ def tweet_time(t):
     return ((int(t["id"]) >> 22) + 1288834974657) // 1000
 
 
-def search_new(api_key, accounts, since):
+def search_new(api_key, accounts, since, *, sorsa_key=""):
     """since以降の対象アカウントのツイートを返す。失敗時は None。"""
     # 括弧が必須。ないとsince_timeが最後のfrom:にしか効かない
     query = "(" + " OR ".join(f"from:{a}" for a in accounts) + f") since_time:{since}"
     tweets, cursor = [], ""
+    seen_cursors = set()
     for _ in range(MAX_PAGES):
         res = None
         for attempt in range(SEARCH_RETRIES):
             try:
-                res = requests.get(
-                    SEARCH_URL,
-                    headers={"x-api-key": api_key},
-                    params={"query": query, "queryType": "Latest", "cursor": cursor},
-                    timeout=30,
-                )
+                if sorsa_key:
+                    payload = {"query": query, "order": "latest"}
+                    if cursor:
+                        payload["next_cursor"] = cursor
+                    res = requests.post(
+                        "https://api.sorsa.io/v3/search-tweets",
+                        headers={"ApiKey": sorsa_key}, json=payload,
+                        timeout=30, allow_redirects=False,
+                    )
+                else:
+                    res = requests.get(
+                        SEARCH_URL,
+                        headers={"x-api-key": api_key},
+                        params={"query": query, "queryType": "Latest", "cursor": cursor},
+                        timeout=30,
+                    )
             except requests.RequestException as e:
                 print(f"[WARN] search attempt {attempt + 1}/{SEARCH_RETRIES}: {e}")
                 res = None
@@ -61,15 +72,27 @@ def search_new(api_key, accounts, since):
             return None
         body = res.json()
         body = body.get("data", body) if "tweets" not in body else body
-        page = [t for t in body.get("tweets", []) if str(t.get("id", "")).isdigit()]
+        if not isinstance(body.get("tweets"), list):
+            print("[ERROR] search: missing tweets array")
+            return None
+        page = [t for t in body["tweets"] if str(t.get("id", "")).isdigit()]
+        if sorsa_key:
+            for t in page:
+                user = t.get("user") or {}
+                t["author"] = {"userName": user.get("username", ""), "name": user.get("display_name") or user.get("username", "")}
+                t["text"] = t.get("full_text") or ""
+                t["isRetweet"] = bool(t.get("retweeted_status"))
         fresh = [t for t in page if tweet_time(t) >= since]
         tweets += fresh
         # since_timeが効かず古いツイートが返ってきた場合は、それ以降のページを取らない(クレジット保護)
         if len(fresh) < len(page):
             break
-        if not body.get("has_next_page") or not body.get("next_cursor"):
+        cursor = body.get("next_cursor")
+        if not page or not cursor or cursor in seen_cursors:
             break
-        cursor = body["next_cursor"]
+        if not sorsa_key and not body.get("has_next_page"):
+            break
+        seen_cursors.add(cursor)
         time.sleep(1)
     return tweets
 
@@ -107,10 +130,12 @@ def send_discord(webhook, username, name, text, url):
 
 
 def main():
+    # Sorsaを使う場合だけ、Actions の実行ステップに SORSA_API_KEY を渡す。
+    sorsa_key = os.environ.get("SORSA_API_KEY", "").strip()
     api_key = os.environ.get("TWITTER_API_KEY")
     webhook = os.environ.get("DISCORD_WEBHOOK_URL")
-    if not api_key or not webhook:
-        print("TWITTER_API_KEY / DISCORD_WEBHOOK_URL が未設定です")
+    if not (api_key or sorsa_key) or not webhook:
+        print("TWITTER_API_KEY または SORSA_API_KEY と DISCORD_WEBHOOK_URL が必要です")
         sys.exit(1)
 
     accounts = load_json(CONFIG_PATH, {}).get("accounts", [])
@@ -125,15 +150,14 @@ def main():
         print(f"[INIT] last_checked={now}")
         return
 
-    tweets = search_new(api_key, accounts, state["last_checked"] - OVERLAP_SEC)
+    tweets = search_new(api_key, accounts, state["last_checked"] - OVERLAP_SEC, sorsa_key=sorsa_key)
     if tweets is None:
         sys.exit(1)  # stateは更新しない(次回同じ範囲を再取得)
 
     seen = set(state.get("seen_ids", []))
-    new = sorted(
-        (t for t in tweets if str(t.get("id", "")).isdigit() and int(t["id"]) not in seen),
-        key=lambda t: int(t["id"]),
-    )
+    # 同じ検索結果がページをまたいで届いても通知は1回だけ。
+    unique = {int(t["id"]): t for t in tweets if str(t.get("id", "")).isdigit()}
+    new = [unique[tid] for tid in sorted(unique.keys() - seen)]
     sent, failed = 0, False
     for t in new:
         tid = int(t["id"])
